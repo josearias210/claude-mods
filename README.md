@@ -28,7 +28,7 @@ More mods are on the way.
 Add the marketplace once, then install any mod from it:
 
 ```
-/plugin marketplace add <owner>/claude-mods
+/plugin marketplace add josearias210/claude-mods
 /plugin install status-bar@claude-mods
 ```
 

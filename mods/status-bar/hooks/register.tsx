@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register, SessionUsage, TurnUsage } from 'claude-code'
 
 import type { Snap } from '../types'
 
-const initial: Snap = { model: '', effort: '', cacheUntil: 0, now: 0, window: 0, percent: null, fiveHour: null, sevenDay: null, startedAt: 0, tokens: 0, usd: null }
+const initial: Snap = { model: '', effort: '', cacheUntil: 0, cacheTtl: 300_000, now: 0, window: 0, percent: null, fiveHour: null, sevenDay: null, startedAt: 0, tokens: 0, usd: null }
 const snap = atom({ plugin: 'status-bar', key: 'snap' } as const, initial)
 
 const SKY = '#7dcfff'
@@ -16,7 +16,13 @@ const BLUE = '#5f87ff'
 const TEAL = '#73daca'
 const MUTED = '#7f849c'
 
-const fmtTokens = (n: number) => (n >= 1_000_000 ? `${n / 1_000_000}M` : `${Math.round(n / 1000)}k`)
+const FIVE_MIN = 300_000
+const ONE_HOUR = 3_600_000
+// the countdown needs the clock every second; the usage figures only every few
+const USAGE_EVERY_TICKS = 15
+
+const fmtTokens = (n: number) =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M` : `${Math.round(n / 1000)}k`
 
 const fmtLeft = (ms: number) => {
   const sec = Math.max(0, Math.round(ms / 1000))
@@ -38,41 +44,85 @@ const fmtUsd = (usd: number) => (usd < 10 ? `$${usd.toFixed(2)}` : `$${usd.toFix
 
 const shortModel = (m: string) => m.replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
-async function refresh($: any) {
-  const now = await $.clock.now()
-  const { context, rateLimits, cost, startedAt } = await $.session.usage()
+type Figures = Pick<SessionUsage, 'context' | 'rateLimits' | 'cost'>
+
+const sameWindow = (a: Snap['fiveHour'], b: Snap['fiveHour']) =>
+  a === b || (a !== null && b !== null && a.pct === b.pct && a.resetsAt === b.resetsAt)
+
+// the usage figures as the snap keeps them; s itself when nothing moved, so no redraw
+const withFigures = (s: Snap, { context, rateLimits, cost }: Figures): Snap => {
   const pick = (k: string) => {
-    const r = (rateLimits ?? []).find((x: any) => x.kind === k)
+    const r = (rateLimits ?? []).find(x => x.kind === k)
     return r ? { pct: Math.round(r.percentUsed), resetsAt: r.resetsAt } : null
   }
-  await update($, snap, (s: Snap) => ({
-    ...s,
-    now,
-    // /clear or a new process restarts the session's count: start tokens over with it
-    startedAt,
-    tokens: s.startedAt === startedAt ? s.tokens : 0,
+  const next = {
     usd: cost ? cost.usd : null,
     window: context.window,
     percent: context.percent ?? null,
     fiveHour: pick('five_hour'),
     sevenDay: pick('seven_day'),
-  }))
+  }
+  const same =
+    next.usd === s.usd &&
+    next.window === s.window &&
+    next.percent === s.percent &&
+    sameWindow(next.fiveHour, s.fiveHour) &&
+    sameWindow(next.sevenDay, s.sevenDay)
+  return same ? s : { ...s, ...next }
 }
 
-async function addTokens($: any, u: any) {
+// /clear or a new process restarts the session's count: start tokens over with it
+const withSession = (s: Snap, startedAt: number): Snap =>
+  s.startedAt === startedAt ? s : { ...s, startedAt, tokens: 0 }
+
+async function refresh($: EngineInterface) {
+  const usage = await $.session.usage()
+  await update($, snap, (s: Snap) => withFigures(withSession(s, usage.startedAt), usage))
+}
+
+async function tick($: EngineInterface) {
+  const now = await $.clock.now()
+  await update($, snap, (s: Snap) => ({ ...s, now }))
+}
+
+async function addTokens($: EngineInterface, u: TurnUsage | null | undefined) {
   if (!u) return
   const n = u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
-  await update($, snap, (s: Snap) => ({ ...s, tokens: s.tokens + n }))
+  // read startedAt first: a step right after /clear belongs to the new session's count
+  const { startedAt } = await $.session.usage()
+  await update($, snap, (s: Snap) => {
+    const cur = withSession(s, startedAt)
+    return { ...cur, tokens: cur.tokens + n }
+  })
 }
 
-let timer:{ cancel: () => void } | undefined
+// how long the cache lives after this response: a write names its lifetime;
+// a response that only read the cache keeps the lifetime last written
+const ttlOf = (u: TurnUsage, prev: number) => {
+  if ((u.ephemeral_1h_input_tokens ?? 0) > 0) return ONE_HOUR
+  if ((u.ephemeral_5m_input_tokens ?? 0) > 0 || u.cache_creation_input_tokens > 0) return FIVE_MIN
+  return prev
+}
+
+let timer: { cancel: () => void } | undefined
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     $.ui.status(undefined)
     timer?.cancel()
-    timer = $.clock.every(1000, () => refresh($))
+    let ticks = 0
+    timer = $.clock.every(1000, async () => {
+      await tick($)
+      if (++ticks % USAGE_EVERY_TICKS === 0) await refresh($)
+    })
+    await tick($)
     await refresh($)
+    return next(e)
+  })
+
+  // the engine pushes new figures after each turn and when a quota window moves
+  on('session.measure', async ($, e, next) => {
+    await update($, snap, (s: Snap) => withFigures(s, e))
     return next(e)
   })
 
@@ -87,17 +137,23 @@ export const register: Register = on => {
       ...s,
       model: e.model,
       effort: e.effort === undefined ? '' : String(e.effort),
+      // another model does not share the cache: the countdown starts over
+      askedModel: e.model,
+      cacheUntil: s.askedModel && e.model !== s.askedModel ? 0 : s.cacheUntil,
     }))
     const res = yield* next(e)
     const u = res.usage
     if (u) {
-      const ttl = (u.ephemeral_1h_input_tokens ?? 0) > 0 ? 3_600_000 : 300_000
       const touched = u.cache_read_input_tokens > 0 || u.cache_creation_input_tokens > 0
-      await update($, snap, (s: Snap) => ({
-        ...s,
-        model: u.model || s.model,
-        cacheUntil: touched ? sentAt + ttl : s.cacheUntil,
-      }))
+      await update($, snap, (s: Snap) => {
+        const ttl = ttlOf(u, s.cacheTtl ?? FIVE_MIN)
+        return {
+          ...s,
+          model: u.model || s.model,
+          cacheTtl: ttl,
+          cacheUntil: touched ? sentAt + ttl : s.cacheUntil,
+        }
+      })
     }
     await addTokens($, u)
     await refresh($)
