@@ -27,6 +27,8 @@ jobs:
             manifest="$source/.claude-plugin/plugin.json"
             [ -f "$manifest" ] || { echo "::error::$name: missing $manifest"; exit 1; }
             [ "$(jq -r .name "$manifest")" = "$name" ] || { echo "::error::$name: name mismatch in $manifest"; exit 1; }
+            listed=$(jq -r --arg n "$name" '.plugins[] | select(.name == $n) | .version' .claude-plugin/marketplace.json)
+            [ "$(jq -r .version "$manifest")" = "$listed" ] || { echo "::error::$name: version in $manifest differs from marketplace.json ($listed)"; exit 1; }
             for m in $(jq -r '.modules[]' "$source/hooks/hooks.json"); do
               [ -f "$source/hooks/$m" ] || { echo "::error::$name: module $m not found"; exit 1; }
             done

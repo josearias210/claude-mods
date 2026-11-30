@@ -12,5 +12,5 @@ A footer bar for Claude Code that keeps the essentials in view:
 ## Install
 
 ```
-/plugin install status-bar --marketplace <owner>/claude-mods
+/plugin install status-bar --marketplace josearias210/claude-mods
 ```
