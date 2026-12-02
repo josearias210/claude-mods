@@ -3,7 +3,7 @@ import type { EngineInterface, Register, SessionUsage, TurnUsage } from 'claude-
 
 import type { Snap } from '../types'
 
-const initial: Snap = { model: '', effort: '', cacheUntil: 0, cacheTtl: 300_000, now: 0, window: 0, percent: null, fiveHour: null, sevenDay: null, startedAt: 0, tokens: 0, usd: null }
+const initial: Snap = { model: '', effort: '', cacheUntil: 0, cacheTtl: 300_000, now: 0, window: 0, percent: null, fiveHour: null, sevenDay: null, startedAt: 0, tokens: 0, usd: null, ctxTokens: null, compactAt: null, warned: false }
 const snap = atom({ plugin: 'status-bar', key: 'snap' } as const, initial)
 
 const SKY = '#7dcfff'
@@ -20,6 +20,11 @@ const FIVE_MIN = 300_000
 const ONE_HOUR = 3_600_000
 // the countdown needs the clock every second; the usage figures only every few
 const USAGE_EVERY_TICKS = 15
+// the near-limit warning comes this many tokens before auto-compaction
+// (350k with the 400k threshold); without a threshold, at this fill
+const WARN_MARGIN = 50_000
+const WARN_FALLBACK = 350_000
+const warnAt = (s: Snap) => (s.compactAt ? Math.max(0, s.compactAt - WARN_MARGIN) : WARN_FALLBACK)
 
 const fmtTokens = (n: number) =>
   n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M` : `${Math.round(n / 1000)}k`
@@ -57,6 +62,7 @@ const withFigures = (s: Snap, { context, rateLimits, cost }: Figures): Snap => {
   }
   const next = {
     usd: cost ? cost.usd : null,
+    ctxTokens: context.tokens ?? null,
     window: context.window,
     percent: context.percent ?? null,
     fiveHour: pick('five_hour'),
@@ -64,6 +70,7 @@ const withFigures = (s: Snap, { context, rateLimits, cost }: Figures): Snap => {
   }
   const same =
     next.usd === s.usd &&
+    next.ctxTokens === (s.ctxTokens ?? null) &&
     next.window === s.window &&
     next.percent === s.percent &&
     sameWindow(next.fiveHour, s.fiveHour) &&
@@ -78,6 +85,35 @@ const withSession = (s: Snap, startedAt: number): Snap =>
 async function refresh($: EngineInterface) {
   const usage = await $.session.usage()
   await update($, snap, (s: Snap) => withFigures(withSession(s, usage.startedAt), usage))
+}
+
+// the auto-compaction threshold, as /context reads it; summary estimates locally, no request
+async function refreshThreshold($: EngineInterface) {
+  const { context } = await $.session.usage({ breakdown: 'summary' })
+  const b = context.breakdown
+  const compactAt = b && b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? null) : null
+  await update($, snap, (s: Snap) => (s.compactAt === compactAt ? s : { ...s, compactAt }))
+}
+
+// one dialog when the context first passes the warning line; again only after it drops below
+async function warnIfNear($: EngineInterface) {
+  const s = await read($, snap)
+  const used = s.ctxTokens ?? 0
+  if (used < warnAt(s)) {
+    if (s.warned) await update($, snap, (x: Snap) => ({ ...x, warned: false }))
+    return
+  }
+  if (s.warned) return
+  await update($, snap, (x: Snap) => ({ ...x, warned: true }))
+  const limit = s.compactAt ? `; se compacta en ${fmtTokens(s.compactAt)}` : ''
+  const answer = await $.ui
+    .ask(`Contexto en ${fmtTokens(used)}${limit}. Estás cerca del límite: ¿seguir o compactar ya?`, {
+      header: 'Contexto',
+      options: ['Seguir', 'Compactar ahora'],
+    })
+    .catch(() => 'Seguir')
+  if (answer !== 'Compactar ahora') return
+  await $.session.compact().catch(() => $.ui.toast('No se pudo compactar ahora: escribe /compact al terminar el turno'))
 }
 
 async function tick($: EngineInterface) {
@@ -117,13 +153,34 @@ export const register: Register = on => {
     })
     await tick($)
     await refresh($)
+    await refreshThreshold($).catch(() => undefined)
     return next(e)
   })
+
+  // auto-compaction always asks first; /compact and a plugin's call are already a choice
+  on('session.compact', { trigger: 'auto' }, async ($, e, next) => {
+    if (e.agentId) return next(e)
+    const s = await read($, snap)
+    const used = s.ctxTokens ? ` (${fmtTokens(s.ctxTokens)})` : ''
+    const answer = await $.ui
+      .ask(`El contexto${used} llegó al límite de auto-compactación. ¿Compactar ahora?`, {
+        header: 'Compactar',
+        options: ['Compactar', 'No compactar'],
+      })
+      // dismissed or nobody to ask: compact, as the engine would
+      .catch(() => 'Compactar')
+    if (answer === 'No compactar') return { skip: 'el usuario prefirió no compactar' }
+    const res = await next(e)
+    await update($, snap, (x: Snap) => ({ ...x, warned: false })).catch(() => undefined)
+    return res
+  }).catch(($, e, next) => next(e))
 
   // the engine pushes new figures after each turn and when a quota window moves
   on('session.measure', async ($, e, next) => {
     await update($, snap, (s: Snap) => withFigures(s, e))
-    return next(e)
+    const res = await next(e)
+    await warnIfNear($)
+    return res
   })
 
   on('turn.step', async function* ($, e, next) {
@@ -157,6 +214,7 @@ export const register: Register = on => {
     }
     await addTokens($, u)
     await refresh($)
+    await refreshThreshold($).catch(() => undefined)
     return res
   })
 
@@ -182,6 +240,12 @@ export const register: Register = on => {
           ▤ {s.window ? fmtTokens(s.window) : '--'}
           {free === null ? '' : ` · ${free}% left`}
         </Text>
+        {s.compactAt ? <Text color={MUTED}> │ </Text> : null}
+        {s.compactAt ? (
+          <Text color={(s.ctxTokens ?? 0) >= warnAt(s) ? RED : ORANGE}>
+            ⇲ {s.ctxTokens ? fmtTokens(s.ctxTokens) : '--'}/{fmtTokens(s.compactAt)}
+          </Text>
+        ) : null}
         {s.fiveHour ? <Text color={MUTED}> │ </Text> : null}
         {s.fiveHour ? (
           <Text color={RED}>

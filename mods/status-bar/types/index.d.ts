@@ -14,6 +14,12 @@ export type Snap = {
   startedAt: number
   tokens: number
   usd: number | null
+  /** input tokens of the last main-thread response; absent before 0.5.0 */
+  ctxTokens?: number | null
+  /** token count at which auto-compaction runs, null when off; absent before 0.5.0 */
+  compactAt?: number | null
+  /** the near-limit warning was shown for this fill; cleared once it drops below */
+  warned?: boolean
 }
 
 declare module 'claude-code' {

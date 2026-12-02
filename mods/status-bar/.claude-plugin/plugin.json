@@ -1,1 +1,1 @@
-{ "name": "status-bar", "version": "0.4.1", "description": "Footer bar: model, effort, cache countdown, context left, 5h/7d quota, session tokens and cost", "author": {"name": "Antonio Arias"}, "types": "./types/index.d.ts" }
+{ "name": "status-bar", "version": "0.5.0", "description": "Footer bar: model, effort, cache countdown, context left, 5h/7d quota, session tokens and cost, compaction threshold with near-limit warning", "author": {"name": "Antonio Arias"}, "types": "./types/index.d.ts" }
