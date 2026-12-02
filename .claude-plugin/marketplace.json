@@ -9,7 +9,7 @@
       "name": "status-bar",
       "source": "./mods/status-bar",
       "description": "Footer bar showing model, effort, cache countdown and context left, plus 5h and 7d quota and session tokens and cost.",
-      "version": "0.4.1"
+      "version": "0.5.0"
     }
   ]
 }
